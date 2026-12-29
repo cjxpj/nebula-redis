@@ -1,0 +1,872 @@
+<link rel="stylesheet" href="./style.css">
+
+<div class="host">
+  <div class="conn-card">
+    <div class="conn-row">
+      <div class="nb-field conn-f conn-addr">
+        <label for="cAddr">地址</label>
+        <input id="cAddr" type="text" placeholder="127.0.0.1:6379 或 redis://..." autocomplete="off">
+      </div>
+      <div class="nb-field conn-f">
+        <label for="cPass">密码</label>
+        <input id="cPass" type="password" placeholder="可留空" autocomplete="new-password">
+      </div>
+      <div class="nb-field conn-f conn-db">
+        <label for="cDb">库号</label>
+        <input id="cDb" type="number" min="0" step="1" placeholder="0" autocomplete="off">
+      </div>
+      <div class="conn-ops">
+        <button id="btnConn" class="nb-btn nb-btn-primary" type="button">连接</button>
+        <button id="btnDisc" class="nb-btn" type="button" disabled>断开</button>
+      </div>
+    </div>
+    <div id="connStatus" class="nb-hint conn-status">未连接</div>
+  </div>
+
+  <div class="workspace">
+    <aside class="sidebar">
+      <div class="side-head">
+        <input id="pattern" class="nb-input side-pattern" type="text" value="*" placeholder="匹配模式，如 user:*" autocomplete="off">
+        <button id="btnKeys" class="nb-btn nb-btn-small" type="button" disabled>扫描</button>
+      </div>
+      <div id="keyMeta" class="nb-hint key-meta"></div>
+      <div id="keyList" class="side-list">
+        <div class="side-empty">连接后扫描键</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div class="main-bar">
+        <div class="key-title-wrap">
+          <span id="keyTitle" class="key-title">未选择键</span>
+          <span id="keyType" class="nb-tag" hidden></span>
+          <span id="keyTtl" class="nb-hint"></span>
+        </div>
+        <div class="main-ops">
+          <label class="nb-check"><input id="autoRefresh" type="checkbox" checked> 实时刷新 3 秒</label>
+          <button id="btnReloadKey" class="nb-btn nb-btn-small" type="button" disabled>刷新</button>
+          <button id="btnDelKey" class="nb-btn nb-btn-small nb-btn-danger" type="button" disabled>删除键</button>
+        </div>
+      </div>
+      <div id="mainError" class="nb-error main-error" hidden></div>
+      <div id="detail" class="detail">
+        <div class="empty-tip">在左侧选择键查看与编辑值；也可以用下方命令控制台执行任意 Redis 命令。</div>
+      </div>
+
+      <div class="console-card">
+        <div class="console-bar">
+          <span class="console-title">命令控制台</span>
+          <span class="nb-hint">如 GET foo / SET foo bar / HGETALL user:1（支持引号）</span>
+          <button id="btnRunCmd" class="nb-btn nb-btn-primary nb-btn-small" type="button">执行</button>
+        </div>
+        <div class="console-row">
+          <input id="cmdInput" class="nb-input cmd-input" type="text" placeholder="输入 Redis 命令，回车执行" autocomplete="off" spellcheck="false">
+        </div>
+        <pre id="cmdResult" class="console-result" hidden></pre>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div id="toast" class="nb-toast"></div>
+
+<script>
+(async function () {
+  const nebula = await window.__nebulaReady
+  const api = nebula.apiPost
+  const $ = (id) => document.getElementById(id)
+  const STORE_KEY = 'nebula_redis_conn'
+  const PASS_KEY = 'nebula_redis_pass'
+
+  const state = {
+    connected: false,
+    keys: [],
+    total: 0,
+    truncated: false,
+    pattern: '*',
+    currentKey: '',
+    detail: null,
+    busy: false,
+  }
+
+  let toastTimer = 0
+
+  function toast(msg, isErr) {
+    const el = $('toast')
+    el.textContent = msg
+    el.className = 'nb-toast' + (isErr ? ' err' : '')
+    el.style.display = 'block'
+    clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => { el.style.display = 'none' }, 2800)
+  }
+
+  function call(type, data, timeout) {
+    return api({ type, data: data || {} }, { noRetry: true, timeout: timeout || 30000 })
+  }
+
+  function errText(e) {
+    return e && e.message ? e.message : String(e || '未知错误')
+  }
+
+  function loadConnForm() {
+    let conf = {}
+    try { conf = JSON.parse(localStorage.getItem(STORE_KEY) || '{}') || {} } catch (e) { conf = {} }
+    $('cAddr').value = conf.address || '127.0.0.1:6379'
+    $('cDb').value = conf.database != null ? String(conf.database) : '0'
+    $('cPass').value = sessionStorage.getItem(PASS_KEY) || ''
+  }
+
+  function saveConnForm() {
+    localStorage.setItem(STORE_KEY, JSON.stringify({
+      address: $('cAddr').value.trim(),
+      database: $('cDb').value.trim() || '0',
+    }))
+    sessionStorage.setItem(PASS_KEY, $('cPass').value)
+  }
+
+  function setUI() {
+    $('btnConn').disabled = state.busy
+    $('btnDisc').disabled = !state.connected || state.busy
+    $('btnKeys').disabled = !state.connected || state.busy
+    $('pattern').disabled = !state.connected
+    $('btnReloadKey').disabled = !state.connected || !state.currentKey || state.busy
+    $('btnDelKey').disabled = !state.connected || !state.currentKey || state.busy
+    $('btnRunCmd').disabled = !state.connected || state.busy
+    $('cmdInput').disabled = !state.connected
+    $('autoRefresh').disabled = !state.connected
+  }
+
+  function setStatus(text) {
+    $('connStatus').textContent = text
+  }
+
+  function showError(msg) {
+    const el = $('mainError')
+    if (!msg) {
+      el.hidden = true
+      el.textContent = ''
+      return
+    }
+    el.hidden = false
+    el.textContent = msg
+  }
+
+  function renderKeys() {
+    const box = $('keyList')
+    box.innerHTML = ''
+    if (!state.connected) {
+      box.innerHTML = '<div class="side-empty">连接后扫描键</div>'
+      $('keyMeta').textContent = ''
+      return
+    }
+    $('keyMeta').textContent = state.total
+      ? '匹配 ' + state.total + ' 个键' + (state.truncated ? '（仅显示前 500 个）' : '')
+      : '没有匹配的键'
+    if (!state.keys.length) {
+      box.innerHTML = '<div class="side-empty">没有匹配的键</div>'
+      return
+    }
+    for (const key of state.keys) {
+      const el = document.createElement('div')
+      el.className = 'side-item' + (key === state.currentKey ? ' on' : '')
+      el.title = key
+      el.textContent = key
+      el.addEventListener('click', () => selectKey(key))
+      box.appendChild(el)
+    }
+  }
+
+  function typeLabel(type) {
+    if (type === 'string') return '字符串'
+    if (type === 'hash') return '哈希'
+    if (type === 'list') return '列表'
+    if (type === 'set') return '集合'
+    if (type === 'zset') return '有序集合'
+    if (type === 'none') return '不存在'
+    return type || '未知'
+  }
+
+  function ttlText(ttl) {
+    const n = Number(ttl)
+    if (ttl === null || ttl === undefined || Number.isNaN(n)) return ''
+    if (n === -1) return '永不过期'
+    if (n === -2) return '键不存在'
+    if (n >= 0) return '剩余 ' + n + ' 秒过期'
+    return ''
+  }
+
+  function setTag(text) {
+    const tag = $('keyType')
+    if (!text) {
+      tag.hidden = true
+      tag.textContent = ''
+      return
+    }
+    tag.hidden = false
+    tag.textContent = text
+  }
+
+  function clearDetail(text) {
+    const box = $('detail')
+    box.innerHTML = ''
+    const tip = document.createElement('div')
+    tip.className = 'empty-tip'
+    tip.textContent = text
+    box.appendChild(tip)
+  }
+
+  function buildTtlBar() {
+    const wrap = document.createElement('div')
+    wrap.className = 'ttl-bar'
+    const ttl = state.detail ? state.detail.ttl : null
+    const info = document.createElement('span')
+    info.className = 'nb-hint'
+    info.textContent = '过期时间：' + (ttlText(ttl) || '—')
+    const input = document.createElement('input')
+    input.type = 'number'
+    input.min = '1'
+    input.step = '1'
+    input.placeholder = '秒'
+    input.className = 'ttl-input'
+    const setBtn = document.createElement('button')
+    setBtn.type = 'button'
+    setBtn.className = 'nb-btn nb-btn-small'
+    setBtn.textContent = '设置过期'
+    const clearBtn = document.createElement('button')
+    clearBtn.type = 'button'
+    clearBtn.className = 'nb-btn nb-btn-small'
+    clearBtn.textContent = '取消过期'
+    setBtn.addEventListener('click', async () => {
+      const v = input.value.trim()
+      if (!v) { toast('请输入过期秒数', true); return }
+      await runAction('redis_expire', { key: state.currentKey, seconds: v }, '已设置过期时间')
+    })
+    clearBtn.addEventListener('click', async () => {
+      await runAction('redis_expire', { key: state.currentKey, seconds: '' }, '已取消过期')
+    })
+    wrap.appendChild(info)
+    wrap.appendChild(input)
+    wrap.appendChild(setBtn)
+    wrap.appendChild(clearBtn)
+    return wrap
+  }
+
+  async function runAction(type, data, okMsg) {
+    if (state.busy) return
+    state.busy = true
+    setUI()
+    try {
+      await call(type, data)
+      if (okMsg) toast(okMsg)
+      await loadKeys(true)
+      await loadDetail(true)
+    } catch (e) {
+      toast('操作失败：' + errText(e), true)
+    } finally {
+      state.busy = false
+      setUI()
+      renderDetail()
+    }
+  }
+
+  function makeField(labelText, placeholder) {
+    const wrap = document.createElement('div')
+    wrap.className = 'nb-field edit-field'
+    const label = document.createElement('label')
+    label.textContent = labelText
+    const input = document.createElement('input')
+    input.type = 'text'
+    input.placeholder = placeholder || ''
+    wrap.appendChild(label)
+    wrap.appendChild(input)
+    return { wrap, input }
+  }
+
+  function renderString(box, valueText) {
+    const ta = document.createElement('textarea')
+    ta.className = 'value-textarea'
+    ta.value = valueText || ''
+    ta.placeholder = '字符串值'
+    ta.spellcheck = false
+    const ops = document.createElement('div')
+    ops.className = 'ops-row'
+    const save = document.createElement('button')
+    save.type = 'button'
+    save.className = 'nb-btn nb-btn-primary nb-btn-small'
+    save.textContent = '保存字符串'
+    save.addEventListener('click', async () => {
+      if (state.busy) return
+      state.busy = true
+      setUI()
+      try {
+        await call('redis_set', { key: state.currentKey, value: ta.value })
+        toast('已保存')
+        await loadKeys(true)
+        await loadDetail(true)
+      } catch (e) {
+        toast('保存失败：' + errText(e), true)
+      } finally {
+        state.busy = false
+        setUI()
+        renderDetail()
+      }
+    })
+    ops.appendChild(save)
+    box.appendChild(buildTtlBar())
+    box.appendChild(ta)
+    box.appendChild(ops)
+  }
+
+  function renderHash(box, valueText) {
+    let obj = {}
+    try { obj = JSON.parse(valueText || '{}') || {} } catch (e) { obj = {} }
+    const table = document.createElement('table')
+    table.className = 'kv-table'
+    const tbody = document.createElement('tbody')
+    const entries = Object.entries(obj)
+    for (const [field, val] of entries) {
+      const tr = document.createElement('tr')
+      const tdF = document.createElement('td')
+      tdF.className = 'kv-field'
+      tdF.textContent = field
+      const tdV = document.createElement('td')
+      const input = document.createElement('input')
+      input.type = 'text'
+      input.className = 'kv-input'
+      input.value = val == null ? '' : String(val)
+      tdV.appendChild(input)
+      const tdO = document.createElement('td')
+      tdO.className = 'kv-ops'
+      const save = document.createElement('button')
+      save.type = 'button'
+      save.className = 'nb-btn nb-btn-small'
+      save.textContent = '保存'
+      save.addEventListener('click', () => runAction('redis_hash_set', {
+        key: state.currentKey, field, value: input.value,
+      }, '已保存字段'))
+      const del = document.createElement('button')
+      del.type = 'button'
+      del.className = 'link-btn danger'
+      del.textContent = '删除'
+      del.addEventListener('click', () => runAction('redis_hash_del', {
+        key: state.currentKey, field,
+      }, '已删除字段'))
+      tdO.appendChild(save)
+      tdO.appendChild(del)
+      tr.appendChild(tdF)
+      tr.appendChild(tdV)
+      tr.appendChild(tdO)
+      tbody.appendChild(tr)
+    }
+    if (!entries.length) {
+      const tr = document.createElement('tr')
+      const td = document.createElement('td')
+      td.colSpan = 3
+      td.className = 'grid-empty'
+      td.textContent = '空哈希'
+      tr.appendChild(td)
+      tbody.appendChild(tr)
+    }
+    table.appendChild(tbody)
+    box.appendChild(buildTtlBar())
+    box.appendChild(table)
+    const addRow = document.createElement('div')
+    addRow.className = 'add-row'
+    const f = document.createElement('input')
+    f.type = 'text'
+    f.placeholder = '字段名'
+    const v = document.createElement('input')
+    v.type = 'text'
+    v.placeholder = '值'
+    const add = document.createElement('button')
+    add.type = 'button'
+    add.className = 'nb-btn nb-btn-primary nb-btn-small'
+    add.textContent = '新增字段'
+    add.addEventListener('click', () => {
+      if (!f.value.trim()) { toast('字段名不能为空', true); return }
+      runAction('redis_hash_set', { key: state.currentKey, field: f.value.trim(), value: v.value }, '已新增字段')
+    })
+    addRow.appendChild(f)
+    addRow.appendChild(v)
+    addRow.appendChild(add)
+    box.appendChild(addRow)
+  }
+
+  function renderList(box, valueText) {
+    let arr = []
+    try { arr = JSON.parse(valueText || '[]') || [] } catch (e) { arr = [] }
+    box.appendChild(buildTtlBar())
+    const list = document.createElement('div')
+    list.className = 'plain-list'
+    if (!arr.length) {
+      const empty = document.createElement('div')
+      empty.className = 'empty-tip'
+      empty.textContent = '空列表'
+      list.appendChild(empty)
+    }
+    arr.forEach((v, i) => {
+      const row = document.createElement('div')
+      row.className = 'plain-row'
+      const idx = document.createElement('span')
+      idx.className = 'row-idx'
+      idx.textContent = String(i)
+      const txt = document.createElement('span')
+      txt.className = 'row-val'
+      txt.textContent = v == null ? 'NULL' : String(v)
+      row.appendChild(idx)
+      row.appendChild(txt)
+      list.appendChild(row)
+    })
+    box.appendChild(list)
+    const addRow = document.createElement('div')
+    addRow.className = 'add-row'
+    const v = document.createElement('input')
+    v.type = 'text'
+    v.placeholder = '要推入的值'
+    const left = document.createElement('button')
+    left.type = 'button'
+    left.className = 'nb-btn nb-btn-small'
+    left.textContent = '左推'
+    left.addEventListener('click', () => runAction('redis_list_push', {
+      key: state.currentKey, value: v.value, side: 'left',
+    }, '已左推'))
+    const right = document.createElement('button')
+    right.type = 'button'
+    right.className = 'nb-btn nb-btn-small'
+    right.textContent = '右推'
+    right.addEventListener('click', () => runAction('redis_list_push', {
+      key: state.currentKey, value: v.value, side: 'right',
+    }, '已右推'))
+    addRow.appendChild(v)
+    addRow.appendChild(left)
+    addRow.appendChild(right)
+    box.appendChild(addRow)
+    const popRow = document.createElement('div')
+    popRow.className = 'ops-row'
+    const popL = document.createElement('button')
+    popL.type = 'button'
+    popL.className = 'nb-btn nb-btn-small'
+    popL.textContent = '左弹'
+    popL.addEventListener('click', () => runAction('redis_list_pop', {
+      key: state.currentKey, side: 'left',
+    }, '已左弹'))
+    const popR = document.createElement('button')
+    popR.type = 'button'
+    popR.className = 'nb-btn nb-btn-small'
+    popR.textContent = '右弹'
+    popR.addEventListener('click', () => runAction('redis_list_pop', {
+      key: state.currentKey, side: 'right',
+    }, '已右弹'))
+    popRow.appendChild(popL)
+    popRow.appendChild(popR)
+    box.appendChild(popRow)
+  }
+
+  function renderSet(box, valueText) {
+    let arr = []
+    try { arr = JSON.parse(valueText || '[]') || [] } catch (e) { arr = [] }
+    box.appendChild(buildTtlBar())
+    const list = document.createElement('div')
+    list.className = 'plain-list'
+    if (!arr.length) {
+      const empty = document.createElement('div')
+      empty.className = 'empty-tip'
+      empty.textContent = '空集合'
+      list.appendChild(empty)
+    }
+    for (const m of arr) {
+      const row = document.createElement('div')
+      row.className = 'plain-row'
+      const txt = document.createElement('span')
+      txt.className = 'row-val'
+      txt.textContent = m == null ? 'NULL' : String(m)
+      const del = document.createElement('button')
+      del.type = 'button'
+      del.className = 'link-btn danger'
+      del.textContent = '移除'
+      del.addEventListener('click', () => runAction('redis_set_remove', {
+        key: state.currentKey, value: String(m),
+      }, '已移除成员'))
+      row.appendChild(txt)
+      row.appendChild(del)
+      list.appendChild(row)
+    }
+    box.appendChild(list)
+    const addRow = document.createElement('div')
+    addRow.className = 'add-row'
+    const v = document.createElement('input')
+    v.type = 'text'
+    v.placeholder = '成员'
+    const add = document.createElement('button')
+    add.type = 'button'
+    add.className = 'nb-btn nb-btn-primary nb-btn-small'
+    add.textContent = '添加成员'
+    add.addEventListener('click', () => {
+      if (v.value === '') { toast('成员不能为空', true); return }
+      runAction('redis_set_add', { key: state.currentKey, value: v.value }, '已添加成员')
+    })
+    addRow.appendChild(v)
+    addRow.appendChild(add)
+    box.appendChild(addRow)
+  }
+
+  function renderZset(box, valueText) {
+    let arr = []
+    try { arr = JSON.parse(valueText || '[]') || [] } catch (e) { arr = [] }
+    box.appendChild(buildTtlBar())
+    const table = document.createElement('table')
+    table.className = 'kv-table'
+    const tbody = document.createElement('tbody')
+    for (const item of arr) {
+      const member = item && item['成员'] != null ? String(item['成员']) : ''
+      const score = item && item['分数'] != null ? String(item['分数']) : ''
+      const tr = document.createElement('tr')
+      const tdM = document.createElement('td')
+      tdM.className = 'kv-field'
+      tdM.textContent = member
+      const tdS = document.createElement('td')
+      const sInput = document.createElement('input')
+      sInput.type = 'text'
+      sInput.className = 'kv-input'
+      sInput.value = score
+      tdS.appendChild(sInput)
+      const tdO = document.createElement('td')
+      tdO.className = 'kv-ops'
+      const save = document.createElement('button')
+      save.type = 'button'
+      save.className = 'nb-btn nb-btn-small'
+      save.textContent = '保存分数'
+      save.addEventListener('click', () => runAction('redis_zset_add', {
+        key: state.currentKey, score: sInput.value, value: member,
+      }, '已保存分数'))
+      const del = document.createElement('button')
+      del.type = 'button'
+      del.className = 'link-btn danger'
+      del.textContent = '移除'
+      del.addEventListener('click', () => runAction('redis_zset_remove', {
+        key: state.currentKey, value: member,
+      }, '已移除成员'))
+      tdO.appendChild(save)
+      tdO.appendChild(del)
+      tr.appendChild(tdM)
+      tr.appendChild(tdS)
+      tr.appendChild(tdO)
+      tbody.appendChild(tr)
+    }
+    if (!arr.length) {
+      const tr = document.createElement('tr')
+      const td = document.createElement('td')
+      td.colSpan = 3
+      td.className = 'grid-empty'
+      td.textContent = '空有序集合'
+      tr.appendChild(td)
+      tbody.appendChild(tr)
+    }
+    table.appendChild(tbody)
+    box.appendChild(table)
+    const addRow = document.createElement('div')
+    addRow.className = 'add-row'
+    const m = document.createElement('input')
+    m.type = 'text'
+    m.placeholder = '成员'
+    const s = document.createElement('input')
+    s.type = 'text'
+    s.placeholder = '分数'
+    const add = document.createElement('button')
+    add.type = 'button'
+    add.className = 'nb-btn nb-btn-primary nb-btn-small'
+    add.textContent = '添加成员'
+    add.addEventListener('click', () => {
+      if (m.value === '') { toast('成员不能为空', true); return }
+      if (s.value.trim() === '') { toast('分数不能为空', true); return }
+      runAction('redis_zset_add', { key: state.currentKey, value: m.value, score: s.value.trim() }, '已添加成员')
+    })
+    addRow.appendChild(m)
+    addRow.appendChild(s)
+    addRow.appendChild(add)
+    box.appendChild(addRow)
+  }
+
+  function renderDetail() {
+    showError('')
+    const box = $('detail')
+    box.innerHTML = ''
+    if (!state.currentKey) {
+      $('keyTitle').textContent = '未选择键'
+      $('keyTitle').title = ''
+      setTag('')
+      $('keyTtl').textContent = ''
+      clearDetail('在左侧选择键查看与编辑值；也可以用下方命令控制台执行任意 Redis 命令。')
+      return
+    }
+    $('keyTitle').textContent = state.currentKey
+    $('keyTitle').title = state.currentKey
+    if (!state.detail) {
+      setTag('')
+      $('keyTtl').textContent = ''
+      clearDetail('加载中…')
+      return
+    }
+    const d = state.detail
+    setTag(typeLabel(d.type))
+    $('keyTtl').textContent = ttlText(d.ttl)
+    if (d.type === 'none') {
+      clearDetail('键已不存在')
+      return
+    }
+    if (d.type === 'string') renderString(box, d.valueText)
+    else if (d.type === 'hash') renderHash(box, d.valueText)
+    else if (d.type === 'list') renderList(box, d.valueText)
+    else if (d.type === 'set') renderSet(box, d.valueText)
+    else if (d.type === 'zset') renderZset(box, d.valueText)
+    else clearDetail('当前类型暂不支持可视化编辑：' + d.type + '，可用命令控制台操作')
+  }
+
+  async function loadKeys(silent) {
+    if (!state.connected) return
+    const pattern = $('pattern').value.trim() || '*'
+    if (!silent) {
+      state.busy = true
+      setUI()
+    }
+    try {
+      const d = await call('redis_keys', { pattern })
+      state.keys = Array.isArray(d.keys) ? d.keys : []
+      state.total = Number(d.total) || state.keys.length
+      state.truncated = !!d.truncated
+      state.pattern = pattern
+      if (state.currentKey && !state.keys.some((k) => k === state.currentKey)) {
+        // 当前键不在当前匹配结果里时不清空，仍可查看
+      }
+      renderKeys()
+    } catch (e) {
+      if (!silent) toast('扫描失败：' + errText(e), true)
+    } finally {
+      if (!silent) {
+        state.busy = false
+        setUI()
+      }
+    }
+  }
+
+  async function loadDetail(silent) {
+    if (!state.connected || !state.currentKey) return
+    if (!silent) {
+      state.busy = true
+      setUI()
+      renderDetail()
+    }
+    try {
+      const d = await call('redis_get', { key: state.currentKey })
+      state.detail = {
+        key: d.key,
+        type: d.type,
+        ttl: d.ttl,
+        valueText: d.valueText == null ? '' : String(d.valueText),
+      }
+      renderDetail()
+    } catch (e) {
+      state.detail = null
+      if (!silent) {
+        renderDetail()
+        showError('读取失败：' + errText(e))
+      }
+    } finally {
+      if (!silent) {
+        state.busy = false
+        setUI()
+      }
+    }
+  }
+
+  async function selectKey(key) {
+    if (state.busy) return
+    state.currentKey = key
+    state.detail = null
+    renderKeys()
+    setUI()
+    await loadDetail()
+  }
+
+  async function connect() {
+    if (state.busy) return
+    state.busy = true
+    setUI()
+    setStatus('正在连接…')
+    try {
+      const d = await call('redis_connect', {
+        address: $('cAddr').value.trim(),
+        password: $('cPass').value,
+        database: $('cDb').value.trim() || '0',
+      })
+      saveConnForm()
+      state.connected = true
+      let text = '已连接'
+      if (d.address) text += ' · ' + d.address
+      if (d.database != null) text += ' · db ' + d.database
+      if (d.ping === true) text += ' · PONG'
+      setStatus(text)
+      toast('Redis 连接成功')
+      state.busy = false
+      setUI()
+      await loadKeys()
+      if (state.currentKey) await loadDetail(true)
+    } catch (e) {
+      state.connected = false
+      state.busy = false
+      setUI()
+      setStatus('连接失败：' + errText(e))
+      toast('连接失败：' + errText(e), true)
+    }
+  }
+
+  async function disconnect() {
+    if (state.busy) return
+    state.busy = true
+    setUI()
+    try { await call('redis_disconnect') } catch (e) {}
+    state.connected = false
+    state.keys = []
+    state.total = 0
+    state.truncated = false
+    state.currentKey = ''
+    state.detail = null
+    state.busy = false
+    setStatus('未连接')
+    renderKeys()
+    renderDetail()
+    setUI()
+  }
+
+  async function loadStatus() {
+    try {
+      const d = await call('redis_status')
+      state.connected = !!d.connected
+      if (state.connected) {
+        let text = '已连接'
+        if (d.address) text += ' · ' + d.address
+        if (d.database != null) text += ' · db ' + d.database
+        if (d.ping === true) text += ' · PONG'
+        setStatus(text)
+      } else {
+        setStatus('未连接')
+      }
+    } catch (e) {
+      state.connected = false
+      setStatus('未连接')
+    }
+    setUI()
+    if (state.connected) await loadKeys()
+  }
+
+  function splitCommand(text) {
+    const out = []
+    let cur = ''
+    let quote = ''
+    let has = false
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]
+      if (quote) {
+        if (ch === '\\' && i + 1 < text.length) {
+          cur += text[++i]
+        } else if (ch === quote) {
+          quote = ''
+        } else {
+          cur += ch
+        }
+      } else if (ch === '"' || ch === "'") {
+        quote = ch
+        has = true
+      } else if (/\s/.test(ch)) {
+        if (has || cur.length) {
+          out.push(cur)
+          cur = ''
+          has = false
+        }
+      } else {
+        cur += ch
+      }
+    }
+    if (has || cur.length) out.push(cur)
+    return out
+  }
+
+  async function runCommand() {
+    if (!state.connected || state.busy) return
+    const parts = splitCommand($('cmdInput').value.trim())
+    if (!parts.length) {
+      toast('请输入 Redis 命令', true)
+      return
+    }
+    state.busy = true
+    setUI()
+    const out = $('cmdResult')
+    out.hidden = false
+    out.textContent = '执行中…'
+    try {
+      const d = await call('redis_command', { command: parts[0], args: parts.slice(1) })
+      out.textContent = d.resultText == null || d.resultText === '' ? '(空)' : String(d.resultText)
+      if (state.currentKey) await loadDetail(true)
+      await loadKeys(true)
+    } catch (e) {
+      out.textContent = '错误：' + errText(e)
+    } finally {
+      state.busy = false
+      setUI()
+    }
+  }
+
+  $('btnConn').addEventListener('click', connect)
+  $('btnDisc').addEventListener('click', disconnect)
+  $('btnKeys').addEventListener('click', () => loadKeys())
+  $('pattern').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); loadKeys() }
+  })
+  $('btnReloadKey').addEventListener('click', async () => {
+    await loadKeys(true)
+    await loadDetail()
+  })
+  $('btnDelKey').addEventListener('click', async () => {
+    if (!state.currentKey || state.busy) return
+    if (!confirm('确认删除键「' + state.currentKey + '」？')) return
+    state.busy = true
+    setUI()
+    try {
+      await call('redis_del', { key: state.currentKey })
+      toast('已删除键')
+      const old = state.currentKey
+      state.currentKey = ''
+      state.detail = null
+      await loadKeys(true)
+      if (state.keys.includes(old)) state.currentKey = old
+      renderKeys()
+      if (!state.currentKey) renderDetail()
+      else await loadDetail(true)
+    } catch (e) {
+      toast('删除失败：' + errText(e), true)
+    } finally {
+      state.busy = false
+      setUI()
+      renderDetail()
+    }
+  })
+  $('btnRunCmd').addEventListener('click', runCommand)
+  $('cmdInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); runCommand() }
+  })
+
+  setInterval(async () => {
+    if (!state.connected || state.busy || !$('autoRefresh').checked) return
+    const active = document.activeElement
+    if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.tagName === 'SELECT')) return
+    await loadKeys(true)
+    if (state.currentKey) await loadDetail(true)
+  }, 3000)
+
+  loadConnForm()
+  setUI()
+  renderKeys()
+  renderDetail()
+  loadStatus()
+})()
+</script>

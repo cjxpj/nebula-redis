@@ -11,8 +11,28 @@
 .NULL:$解码 ASCII "110 117 108 108"$
 .美元:$解码 ASCII 36$
 .星号:$解码 ASCII 42$
+.redis面板连接:
+.redis面板地址:
+.redis面板库:
 
-// 数据库.创建redis：创建 Redis 连接对象。
-//@注册 数据库.创建redis
-[公开函数]Redis创建连接 地址 密码 库号 失败默认
-$Redis创建 %地址% %密码% %库号% %失败默认%$
+// 服务器启动：登记管理面板的 Redis 面板事件。
+[广播函数]服务器启动 服务器
+事:new $事件$
+如果:%事%!=
+    $事.监听 redis_status %函数@Redis状态%$
+    $事.监听 redis_connect %函数@Redis连接%$
+    $事.监听 redis_disconnect %函数@Redis断开%$
+    $事.监听 redis_keys %函数@Redis键列表%$
+    $事.监听 redis_get %函数@Redis读键%$
+    $事.监听 redis_command %函数@Redis命令%$
+    $事.监听 redis_set %函数@Redis设置%$
+    $事.监听 redis_del %函数@Redis删键%$
+    $事.监听 redis_expire %函数@Redis过期%$
+    $事.监听 redis_hash_set %函数@Redis哈希设置%$
+    $事.监听 redis_hash_del %函数@Redis哈希删除%$
+    $事.监听 redis_list_push %函数@Redis列表推入%$
+    $事.监听 redis_list_pop %函数@Redis列表弹出%$
+    $事.监听 redis_set_add %函数@Redis集合添加%$
+    $事.监听 redis_set_remove %函数@Redis集合移除%$
+    $事.监听 redis_zset_add %函数@Redis有序添加%$
+    $事.监听 redis_zset_remove %函数@Redis有序移除%$
