@@ -1,5 +1,8 @@
 
 [f]初始化
+忽:$临时写 redis::面板::连接 空 0$
+忽:$临时写 redis::面板::地址 空 0$
+忽:$临时写 redis::面板::库 空 0$
 .cr:$整数转字节 13 1$
 .lf:$整数转字节 10 1$
 .CRLF:$字节拼接 %cr% %lf%$
@@ -11,9 +14,6 @@
 .NULL:$解码 ASCII "110 117 108 108"$
 .美元:$解码 ASCII 36$
 .星号:$解码 ASCII 42$
-.redis面板连接:
-.redis面板地址:
-.redis面板库:
 
 // 服务器启动：登记管理面板的 Redis 面板事件。
 [广播函数]服务器启动 服务器
@@ -36,3 +36,4 @@
     $事.监听 redis_set_remove %函数@Redis集合移除%$
     $事.监听 redis_zset_add %函数@Redis有序添加%$
     $事.监听 redis_zset_remove %函数@Redis有序移除%$
+
